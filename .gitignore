@@ -1,0 +1,13 @@
+# Binary
+forge
+
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+
+# Go test cache
+*.test
+*.out
