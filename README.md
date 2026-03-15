@@ -105,6 +105,9 @@ forge add <name> --name <alias>   Install with a custom local name
 
 forge list                        Show all configured servers
 
+forge enable <name>               Enable a configured server
+forge disable <name>              Disable a server (keeps config, won't start)
+
 forge up                          Start the gateway as a background daemon
 forge up --foreground             Run in the foreground (use this in MCP config)
 forge stop                        Stop the background daemon
@@ -185,7 +188,7 @@ Secrets are stored separately at `~/.config/forge/secrets.yaml` (mode `0600`) an
 - [x] Smithery registry integration — `forge search`, `forge add <name>`
 - [x] Isolated Node.js and Python runtimes
 - [x] Unified MCP gateway with concurrent request routing
-- [ ] `forge enable` / `forge disable` — toggle servers without editing YAML
+- [x] `forge enable` / `forge disable` — toggle servers without editing YAML
 - [ ] WASM / Docker isolation backend
 - [ ] Menubar app (macOS / Linux / Windows)
 - [ ] Permissions system — per-server network and filesystem access controls
