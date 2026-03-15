@@ -16,9 +16,11 @@ import (
 )
 
 var (
-	addName    string
-	addRuntime string
-	addContext string
+	addName         string
+	addRuntime      string
+	addContext      string
+	addIsolation       string
+	addIsolateNetwork  bool
 )
 
 var addCmd = &cobra.Command{
@@ -48,6 +50,10 @@ Examples:
 		if addContext == "" {
 			addContext = config.ContextAvailable
 		}
+		if addIsolation != "" && addIsolation != config.IsolationAuto &&
+			addIsolation != config.IsolationNative && addIsolation != config.IsolationBwrap && addIsolation != config.IsolationNone {
+			return fmt.Errorf("invalid --isolation %q: must be auto, native, bwrap, or none", addIsolation)
+		}
 
 		// Smithery lookup: if source doesn't look like a URL or local path,
 		// resolve it from the registry first.
@@ -63,6 +69,8 @@ func init() {
 	addCmd.Flags().StringVar(&addName, "name", "", "Name for the server (defaults to repo/registry name)")
 	addCmd.Flags().StringVar(&addRuntime, "runtime", "", "Runtime override: node or python")
 	addCmd.Flags().StringVar(&addContext, "context", "", "Context tier: pinned, available (default), or lazy")
+	addCmd.Flags().StringVar(&addIsolation, "isolation", "", "Isolation backend: auto (default), native, bwrap, or none")
+	addCmd.Flags().BoolVar(&addIsolateNetwork, "isolate-network", false, "Apply network namespace (no outbound connections; use for local-only servers)")
 }
 
 // addFromRegistry resolves a short name via Smithery and installs locally.
@@ -117,31 +125,35 @@ func addFromRegistry(qualifiedName string) error {
 				return fmt.Errorf("download bundle: %w", err)
 			}
 			serverCfg = &config.ServerConfig{
-				Name:        name,
-				Source:      "smithery:" + qualifiedName,
-				Runtime:     "node",
-				Command:     "node",
-				Args:        []string{bundlePath},
-				Env:         map[string]string{},
-				Secrets:     []string{},
-				InstallPath: installPath,
-				Enabled:     true,
-				Context:     addContext,
+				Name:         name,
+				Source:       "smithery:" + qualifiedName,
+				Runtime:      "node",
+				Command:      "node",
+				Args:         []string{bundlePath},
+				Env:          map[string]string{},
+				Secrets:      []string{},
+				InstallPath:  installPath,
+				Enabled:      true,
+				Context:      addContext,
+				Isolation:    addIsolation,
+				IsolateNetwork: addIsolateNetwork,
 			}
 		} else if stdio != nil {
 			// Use command/args directly (e.g. npx -y @pkg).
 			dim.Printf("  command: %s %s\n\n", stdio.Command, strings.Join(stdio.Args, " "))
 			serverCfg = &config.ServerConfig{
-				Name:        name,
-				Source:      "smithery:" + qualifiedName,
-				Runtime:     inferRuntimeFromCommand(stdio.Command),
-				Command:     stdio.Command,
-				Args:        stdio.Args,
-				Env:         map[string]string{},
-				Secrets:     []string{},
-				InstallPath: "",
-				Enabled:     true,
-				Context:     addContext,
+				Name:         name,
+				Source:       "smithery:" + qualifiedName,
+				Runtime:      inferRuntimeFromCommand(stdio.Command),
+				Command:      stdio.Command,
+				Args:         stdio.Args,
+				Env:          map[string]string{},
+				Secrets:      []string{},
+				InstallPath:  "",
+				Enabled:      true,
+				Context:      addContext,
+				Isolation:    addIsolation,
+				IsolateNetwork: addIsolateNetwork,
 			}
 		}
 		break
@@ -206,6 +218,8 @@ func addFromURL(source string) error {
 		return fmt.Errorf("install: %w", err)
 	}
 	serverCfg.Context = addContext
+	serverCfg.Isolation = addIsolation
+	serverCfg.IsolateNetwork = addIsolateNetwork
 
 	cfg.Servers = append(cfg.Servers, *serverCfg)
 	if err := config.Save(cfg); err != nil {

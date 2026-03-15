@@ -48,7 +48,7 @@ func runForeground() error {
 		return fmt.Errorf("load secrets: %w", err)
 	}
 
-	gw := gateway.New(cfg.Servers, secrets)
+	gw := gateway.New(cfg.Servers, secrets, cfg.Isolation.EffectiveMode())
 	if err := gw.Start(); err != nil {
 		return fmt.Errorf("start gateway: %w", err)
 	}

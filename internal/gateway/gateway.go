@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tekikaito/forge/internal/config"
+	"github.com/tekikaito/forge/internal/isolation"
 )
 
 // ToolInfo describes an MCP tool offered by a child server.
@@ -149,11 +150,12 @@ func extractIntID(v interface{}) int64 {
 
 // Gateway is the parent MCP server that aggregates all child servers.
 type Gateway struct {
-	children    []*ChildServer        // running children (pinned + available + loaded-lazy)
-	lazyConfigs []config.ServerConfig // lazy server configs not yet started
-	secrets     config.Secrets
-	mu          sync.RWMutex
-	reqID       atomic.Int64
+	children      []*ChildServer        // running children (pinned + available + loaded-lazy)
+	lazyConfigs   []config.ServerConfig // lazy server configs not yet started
+	secrets       config.Secrets
+	isolationMode string // global default isolation mode
+	mu            sync.RWMutex
+	reqID         atomic.Int64
 
 	// toolsChanged is set by forge_load/forge_unload handlers.
 	// Run() checks it after each response and sends notifications/tools/list_changed.
@@ -162,8 +164,8 @@ type Gateway struct {
 
 // New creates a Gateway. Pinned and available servers get ChildServer instances;
 // lazy servers are deferred until forge_load is called.
-func New(servers []config.ServerConfig, secrets config.Secrets) *Gateway {
-	g := &Gateway{secrets: secrets}
+func New(servers []config.ServerConfig, secrets config.Secrets, isolationMode string) *Gateway {
+	g := &Gateway{secrets: secrets, isolationMode: isolationMode}
 	for _, s := range servers {
 		if !s.Enabled {
 			continue
@@ -199,6 +201,24 @@ func (g *Gateway) newChildServer(s config.ServerConfig) *ChildServer {
 	child.Cmd = exec.Command(s.Command, s.Args...)
 	child.Cmd.Env = env
 	child.Cmd.Stderr = os.Stderr
+
+	// Apply isolation. Per-server setting overrides the global mode.
+	isoMode := s.Isolation
+	if isoMode == "" {
+		isoMode = g.isolationMode
+	}
+	backend := isolation.SelectBackend(isoMode)
+	opts := isolation.Options{
+		InstallPath:    s.InstallPath,
+		IsolateNetwork: s.IsolateNetwork,
+	}
+	if err := backend.Prepare(child.Cmd, opts); err != nil {
+		fmt.Fprintf(os.Stderr, "[forge] warning: isolation setup for %q failed (%s): %v\n",
+			s.Name, backend.Name(), err)
+	} else {
+		fmt.Fprintf(os.Stderr, "[forge] isolation: %s → %s\n", s.Name, backend.Name())
+	}
+
 	return child
 }
 

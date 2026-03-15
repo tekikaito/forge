@@ -164,6 +164,10 @@ Child servers run concurrently — multiple in-flight tool calls are handled in 
 Config lives at `~/.config/forge/config.yaml`:
 
 ```yaml
+# Global isolation default (auto | native | bwrap | none)
+isolation:
+  mode: auto
+
 servers:
   - name: postgres
     source: smithery:HenkDz/postgresql-mcp-server
@@ -176,9 +180,28 @@ servers:
       - DATABASE_URL # injected from forge secrets at runtime
     install_path: /home/user/.config/forge/servers/postgres
     enabled: true
+    context: available          # pinned | available | lazy
+    isolation: auto             # override per-server; inherits global if omitted
+    isolate_network: false      # true = apply CLONE_NEWNET (no outbound connections)
 ```
 
 Secrets are stored separately at `~/.config/forge/secrets.yaml` (mode `0600`) and injected as environment variables at startup — they never appear in the main config file.
+
+### Isolation backends
+
+| Backend  | How                                        | Requires         |
+| -------- | ------------------------------------------ | ---------------- |
+| `auto`   | Picks best available (bwrap → native → none) | —              |
+| `native` | Linux namespaces + Landlock + seccomp-bpf  | Linux 5.13+      |
+| `bwrap`  | Bubblewrap wrapper                         | `apt install bubblewrap` |
+| `none`   | No isolation (debug only)                  | —                |
+
+The `native` backend applies:
+- **PID namespace** — child cannot enumerate host processes
+- **IPC / UTS namespaces** — isolated IPC and hostname
+- **User namespace** — runs with your UID, no privileges
+- **Landlock** — filesystem access restricted to system libs + server install path + caches
+- **seccomp deny-list** — `ptrace`, `mount`, `reboot`, `kexec`, `bpf` and other dangerous syscalls blocked
 
 ---
 
@@ -189,7 +212,7 @@ Secrets are stored separately at `~/.config/forge/secrets.yaml` (mode `0600`) an
 - [x] Isolated Node.js and Python runtimes
 - [x] Unified MCP gateway with concurrent request routing
 - [x] `forge enable` / `forge disable` — toggle servers without editing YAML
-- [ ] WASM / Docker isolation backend
+- [x] Process isolation — pluggable backends: native Linux (namespaces+Landlock+seccomp) and bubblewrap
 - [ ] Menubar app (macOS / Linux / Windows)
 - [ ] Permissions system — per-server network and filesystem access controls
 
