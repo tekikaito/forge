@@ -97,11 +97,13 @@ func (c *ChildServer) request(method string, params interface{}) (Response, erro
 }
 
 // readLoop runs in a goroutine, routing child responses to pending channels.
+// Child messages are read as raw JSON and unmarshaled directly as Response so
+// that the "result" field is not lost (Request has no Result field).
 func (c *ChildServer) readLoop(reader *bufio.Reader) {
 	for {
-		msg, err := ReadMessage(reader)
+		line, err := reader.ReadBytes('\n')
 		if err != nil {
-			// Child exited or error — close all pending requests.
+			// Child exited or pipe closed — unblock all pending requests.
 			c.pendingMu.Lock()
 			for id, ch := range c.pending {
 				ch <- ErrorResponse(id, CodeInternalError, fmt.Sprintf("child %s disconnected: %v", c.Config.Name, err))
@@ -111,22 +113,24 @@ func (c *ChildServer) readLoop(reader *bufio.Reader) {
 			return
 		}
 
-		// Notifications from child are logged and discarded.
-		if msg.IsNotification() {
+		var resp Response
+		if err := json.Unmarshal(line, &resp); err != nil {
+			continue // malformed line, skip
+		}
+
+		// Skip notifications (no ID) — child shouldn't send these during a
+		// request/response cycle, but handle gracefully if it does.
+		if resp.ID == nil {
 			continue
 		}
 
-		// Route to the pending channel for this ID.
-		id := extractIntID(msg.ID)
+		id := extractIntID(resp.ID)
 
 		c.pendingMu.Lock()
 		ch, ok := c.pending[id]
 		c.pendingMu.Unlock()
 
 		if ok {
-			var resp Response
-			raw, _ := json.Marshal(msg)
-			json.Unmarshal(raw, &resp)
 			ch <- resp
 		}
 	}
