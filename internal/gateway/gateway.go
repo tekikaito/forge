@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,14 +40,14 @@ type PromptInfo struct {
 	ownerIndex  int
 }
 
-// ChildServer wraps a running MCP child process with a concurrent request demux.
+// ChildServer wraps a running MCP child process.
 type ChildServer struct {
-	Config    config.ServerConfig
-	Cmd       *exec.Cmd
-	writerMu  sync.Mutex
-	writer    io.Writer
+	Config   config.ServerConfig
+	Cmd      *exec.Cmd
+	writerMu sync.Mutex
+	writer   io.Writer
 
-	// Pending request demux: maps forge-assigned ID → response channel.
+	// Concurrent request demux: maps forge-assigned ID → response channel.
 	pendingMu sync.Mutex
 	pending   map[int64]chan Response
 	nextID    atomic.Int64
@@ -54,9 +55,13 @@ type ChildServer struct {
 	Tools     []ToolInfo
 	Resources []ResourceInfo
 	Prompts   []PromptInfo
+
+	// loaded tracks whether this child's full tools are visible in tools/list.
+	// Always true for pinned servers. Toggled by forge_load / forge_unload.
+	loaded bool
 }
 
-// send serializes v as JSON to the child's stdin (thread-safe).
+// send serialises v as JSON to the child's stdin (thread-safe).
 func (c *ChildServer) send(v interface{}) error {
 	c.writerMu.Lock()
 	defer c.writerMu.Unlock()
@@ -64,7 +69,7 @@ func (c *ChildServer) send(v interface{}) error {
 }
 
 // request sends a request to the child and waits for the matching response.
-// It is safe to call concurrently from multiple goroutines.
+// Safe for concurrent use — uses the demux pending map.
 func (c *ChildServer) request(method string, params interface{}) (Response, error) {
 	id := c.nextID.Add(1)
 	ch := make(chan Response, 1)
@@ -97,16 +102,14 @@ func (c *ChildServer) request(method string, params interface{}) (Response, erro
 }
 
 // readLoop runs in a goroutine, routing child responses to pending channels.
-// Child messages are read as raw JSON and unmarshaled directly as Response so
-// that the "result" field is not lost (Request has no Result field).
 func (c *ChildServer) readLoop(reader *bufio.Reader) {
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
-			// Child exited or pipe closed — unblock all pending requests.
 			c.pendingMu.Lock()
 			for id, ch := range c.pending {
-				ch <- ErrorResponse(id, CodeInternalError, fmt.Sprintf("child %s disconnected: %v", c.Config.Name, err))
+				ch <- ErrorResponse(id, CodeInternalError,
+					fmt.Sprintf("child %s disconnected: %v", c.Config.Name, err))
 				delete(c.pending, id)
 			}
 			c.pendingMu.Unlock()
@@ -115,21 +118,16 @@ func (c *ChildServer) readLoop(reader *bufio.Reader) {
 
 		var resp Response
 		if err := json.Unmarshal(line, &resp); err != nil {
-			continue // malformed line, skip
-		}
-
-		// Skip notifications (no ID) — child shouldn't send these during a
-		// request/response cycle, but handle gracefully if it does.
-		if resp.ID == nil {
 			continue
+		}
+		if resp.ID == nil {
+			continue // notification from child — discard
 		}
 
 		id := extractIntID(resp.ID)
-
 		c.pendingMu.Lock()
 		ch, ok := c.pending[id]
 		c.pendingMu.Unlock()
-
 		if ok {
 			ch <- resp
 		}
@@ -151,42 +149,60 @@ func extractIntID(v interface{}) int64 {
 
 // Gateway is the parent MCP server that aggregates all child servers.
 type Gateway struct {
-	children []*ChildServer
-	mu       sync.RWMutex
-	reqID    atomic.Int64
+	children    []*ChildServer        // running children (pinned + available + loaded-lazy)
+	lazyConfigs []config.ServerConfig // lazy server configs not yet started
+	secrets     config.Secrets
+	mu          sync.RWMutex
+	reqID       atomic.Int64
+
+	// toolsChanged is set by forge_load/forge_unload handlers.
+	// Run() checks it after each response and sends notifications/tools/list_changed.
+	toolsChanged bool
 }
 
-// New creates a Gateway from the enabled servers in the config.
+// New creates a Gateway. Pinned and available servers get ChildServer instances;
+// lazy servers are deferred until forge_load is called.
 func New(servers []config.ServerConfig, secrets config.Secrets) *Gateway {
-	g := &Gateway{}
+	g := &Gateway{secrets: secrets}
 	for _, s := range servers {
 		if !s.Enabled {
 			continue
 		}
-		env := os.Environ()
-		for k, v := range s.Env {
-			env = append(env, k+"="+v)
+		if s.EffectiveContext() == config.ContextLazy {
+			g.lazyConfigs = append(g.lazyConfigs, s)
+			continue
 		}
-		for _, secretKey := range s.Secrets {
-			if val, ok := secrets[secretKey]; ok {
-				env = append(env, secretKey+"="+val)
-			}
+		child := g.newChildServer(s)
+		if s.EffectiveContext() == config.ContextPinned {
+			child.loaded = true
 		}
-
-		child := &ChildServer{
-			Config:  s,
-			pending: make(map[int64]chan Response),
-		}
-		child.Cmd = exec.Command(s.Command, s.Args...)
-		child.Cmd.Env = env
-		child.Cmd.Stderr = os.Stderr
-
 		g.children = append(g.children, child)
 	}
 	return g
 }
 
-// Start launches all child servers and performs the MCP initialization handshake.
+// newChildServer builds a ChildServer (does not start it).
+func (g *Gateway) newChildServer(s config.ServerConfig) *ChildServer {
+	env := os.Environ()
+	for k, v := range s.Env {
+		env = append(env, k+"="+v)
+	}
+	for _, secretKey := range s.Secrets {
+		if val, ok := g.secrets[secretKey]; ok {
+			env = append(env, secretKey+"="+val)
+		}
+	}
+	child := &ChildServer{
+		Config:  s,
+		pending: make(map[int64]chan Response),
+	}
+	child.Cmd = exec.Command(s.Command, s.Args...)
+	child.Cmd.Env = env
+	child.Cmd.Stderr = os.Stderr
+	return child
+}
+
+// Start launches all pinned and available child servers.
 func (g *Gateway) Start() error {
 	for _, child := range g.children {
 		if err := g.startChild(child); err != nil {
@@ -212,18 +228,14 @@ func (g *Gateway) startChild(child *ChildServer) error {
 		return fmt.Errorf("start process: %w", err)
 	}
 
-	reader := bufio.NewReader(stdout)
+	go child.readLoop(bufio.NewReader(stdout))
 
-	// Start background reader — routes responses to pending channels.
-	go child.readLoop(reader)
-
-	// --- MCP initialization handshake ---
-	initParams := map[string]interface{}{
+	// MCP initialization handshake.
+	resp, err := child.request("initialize", map[string]interface{}{
 		"protocolVersion": "2024-11-05",
 		"capabilities":    map[string]interface{}{},
 		"clientInfo":      map[string]interface{}{"name": "forge-gateway", "version": "0.1.0"},
-	}
-	resp, err := child.request("initialize", initParams)
+	})
 	if err != nil {
 		return fmt.Errorf("initialize: %w", err)
 	}
@@ -231,12 +243,9 @@ func (g *Gateway) startChild(child *ChildServer) error {
 		return fmt.Errorf("initialize error: %s", resp.Error.Message)
 	}
 
-	// Send initialized notification (no response expected).
 	child.send(NewNotification("notifications/initialized", nil))
 
-	// Collect tools.
-	toolsResp, err := child.request("tools/list", map[string]interface{}{})
-	if err == nil && toolsResp.Error == nil {
+	if toolsResp, err := child.request("tools/list", map[string]interface{}{}); err == nil && toolsResp.Error == nil {
 		var result struct {
 			Tools []ToolInfo `json:"tools"`
 		}
@@ -245,9 +254,7 @@ func (g *Gateway) startChild(child *ChildServer) error {
 		}
 	}
 
-	// Collect resources (optional).
-	resResp, err := child.request("resources/list", map[string]interface{}{})
-	if err == nil && resResp.Error == nil {
+	if resResp, err := child.request("resources/list", map[string]interface{}{}); err == nil && resResp.Error == nil {
 		var result struct {
 			Resources []ResourceInfo `json:"resources"`
 		}
@@ -256,9 +263,7 @@ func (g *Gateway) startChild(child *ChildServer) error {
 		}
 	}
 
-	// Collect prompts (optional).
-	promptsResp, err := child.request("prompts/list", map[string]interface{}{})
-	if err == nil && promptsResp.Error == nil {
+	if promptsResp, err := child.request("prompts/list", map[string]interface{}{}); err == nil && promptsResp.Error == nil {
 		var result struct {
 			Prompts []PromptInfo `json:"prompts"`
 		}
@@ -272,7 +277,19 @@ func (g *Gateway) startChild(child *ChildServer) error {
 	return nil
 }
 
-// Stop gracefully shuts down all child servers.
+// createAndStartChild_nolock builds, starts, and handshakes a new child from cfg.
+// Does NOT modify g.children or g.lazyConfigs — caller manages those.
+// Safe to call without holding g.mu.
+func (g *Gateway) createAndStartChild_nolock(cfg config.ServerConfig) (*ChildServer, error) {
+	child := g.newChildServer(cfg)
+	if err := g.startChild(child); err != nil {
+		return nil, err
+	}
+	child.loaded = true
+	return child, nil
+}
+
+// Stop gracefully shuts down all running child servers.
 func (g *Gateway) Stop() {
 	for _, child := range g.children {
 		if child.Cmd != nil && child.Cmd.Process != nil {
@@ -300,6 +317,7 @@ func (g *Gateway) Stop() {
 }
 
 // Run is the main gateway loop: reads from stdin, routes, writes to stdout.
+// After each response it flushes any pending tools/list_changed notification.
 func (g *Gateway) Run(ctx context.Context) error {
 	reader := bufio.NewReader(os.Stdin)
 	for {
@@ -326,6 +344,14 @@ func (g *Gateway) Run(ctx context.Context) error {
 		resp := g.handleRequest(req)
 		if err := WriteMessage(os.Stdout, resp); err != nil {
 			return fmt.Errorf("write response: %w", err)
+		}
+
+		// Flush tools/list_changed notification set by forge_load / forge_unload.
+		// Safe without a mutex: Run() is the only writer to stdout, and toolsChanged
+		// is only set from within handleRequest (same goroutine).
+		if g.toolsChanged {
+			g.toolsChanged = false
+			WriteMessage(os.Stdout, NewNotification("notifications/tools/list_changed", nil))
 		}
 	}
 }
@@ -366,23 +392,119 @@ func (g *Gateway) handleRequest(req *Request) Response {
 	case "prompts/list":
 		return g.handlePromptsList(req)
 	default:
-		return ErrorResponse(req.ID, CodeMethodNotFound, fmt.Sprintf("method not found: %s", req.Method))
+		return ErrorResponse(req.ID, CodeMethodNotFound,
+			fmt.Sprintf("method not found: %s", req.Method))
 	}
 }
+
+// ── Tool list ──────────────────────────────────────────────────────────────
 
 func (g *Gateway) handleToolsList(req *Request) Response {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
 	var tools []ToolInfo
+
+	// Forge meta-tools (always present).
+	tools = append(tools,
+		g.forgeLoadTool(),
+		g.forgeUnloadTool(),
+		g.forgeServersTool(),
+	)
+
+	// Child tools: pinned always, available/lazy only when loaded.
 	for _, child := range g.children {
-		tools = append(tools, child.Tools...)
+		if child.Config.EffectiveContext() == config.ContextPinned || child.loaded {
+			tools = append(tools, child.Tools...)
+		}
 	}
-	if tools == nil {
-		tools = []ToolInfo{}
-	}
+
 	return SuccessResponse(req.ID, map[string]interface{}{"tools": tools})
 }
+
+// ── Forge meta-tool descriptors (called under RLock) ──────────────────────
+
+func (g *Gateway) forgeLoadTool() ToolInfo {
+	var sb strings.Builder
+	sb.WriteString("Load an MCP server to make its full tools available in this session.\n")
+
+	var availLines []string
+	for _, child := range g.children {
+		if child.Config.EffectiveContext() != config.ContextPinned && !child.loaded {
+			names := make([]string, len(child.Tools))
+			for i, t := range child.Tools {
+				names[i] = t.Name
+			}
+			availLines = append(availLines,
+				fmt.Sprintf("  %s: [%s]", child.Config.Name, strings.Join(names, ", ")))
+		}
+	}
+	if len(availLines) > 0 {
+		sb.WriteString("\nAvailable (not loaded):\n")
+		for _, l := range availLines {
+			sb.WriteString(l + "\n")
+		}
+	}
+
+	if len(g.lazyConfigs) > 0 {
+		sb.WriteString("\nLazy (will start on load):\n")
+		for _, lc := range g.lazyConfigs {
+			sb.WriteString(fmt.Sprintf("  %s\n", lc.Name))
+		}
+	}
+
+	return ToolInfo{
+		Name:        "forge_load",
+		Description: sb.String(),
+		InputSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"server": {"type": "string", "description": "Name of the server to load"}
+			},
+			"required": ["server"]
+		}`),
+	}
+}
+
+func (g *Gateway) forgeUnloadTool() ToolInfo {
+	var sb strings.Builder
+	sb.WriteString("Unload a loaded MCP server to remove its tools from context.\n")
+
+	var loaded []string
+	for _, child := range g.children {
+		if child.Config.EffectiveContext() != config.ContextPinned && child.loaded {
+			loaded = append(loaded, child.Config.Name)
+		}
+	}
+	if len(loaded) > 0 {
+		sb.WriteString("\nCurrently loaded (can be unloaded):\n")
+		for _, n := range loaded {
+			sb.WriteString("  " + n + "\n")
+		}
+	}
+
+	return ToolInfo{
+		Name:        "forge_unload",
+		Description: sb.String(),
+		InputSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"server": {"type": "string", "description": "Name of the server to unload"}
+			},
+			"required": ["server"]
+		}`),
+	}
+}
+
+func (g *Gateway) forgeServersTool() ToolInfo {
+	return ToolInfo{
+		Name:        "forge_servers",
+		Description: "List all forge-managed servers with their current state (pinned/loaded/available/lazy).",
+		InputSchema: json.RawMessage(`{"type": "object", "properties": {}}`),
+	}
+}
+
+// ── Tool call routing ──────────────────────────────────────────────────────
 
 func (g *Gateway) handleToolsCall(req *Request) Response {
 	var params struct {
@@ -393,9 +515,23 @@ func (g *Gateway) handleToolsCall(req *Request) Response {
 		return ErrorResponse(req.ID, CodeInvalidParams, "invalid params")
 	}
 
+	// Route forge meta-tools before any child lookup.
+	switch params.Name {
+	case "forge_load":
+		return g.handleForgeLoad(req, params.Arguments)
+	case "forge_unload":
+		return g.handleForgeUnload(req, params.Arguments)
+	case "forge_servers":
+		return g.handleForgeServers(req)
+	}
+
+	// Child tool routing.
 	g.mu.RLock()
 	var owner *ChildServer
 	for _, child := range g.children {
+		if child.Config.EffectiveContext() != config.ContextPinned && !child.loaded {
+			continue // tools not currently exposed
+		}
 		for _, t := range child.Tools {
 			if t.Name == params.Name {
 				owner = child
@@ -409,11 +545,135 @@ func (g *Gateway) handleToolsCall(req *Request) Response {
 	g.mu.RUnlock()
 
 	if owner == nil {
-		return ErrorResponse(req.ID, CodeMethodNotFound, fmt.Sprintf("tool not found: %s", params.Name))
+		return ErrorResponse(req.ID, CodeMethodNotFound,
+			fmt.Sprintf("tool not found: %s", params.Name))
 	}
-
 	return g.forwardToChild(owner, req)
 }
+
+// ── Forge meta-tool handlers ───────────────────────────────────────────────
+
+func (g *Gateway) handleForgeLoad(req *Request, args json.RawMessage) Response {
+	var a struct {
+		Server string `json:"server"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil || a.Server == "" {
+		return ErrorResponse(req.ID, CodeInvalidParams, "missing required argument: server")
+	}
+
+	g.mu.Lock()
+
+	// Case 1: available child, not yet loaded → promote it.
+	for _, child := range g.children {
+		if child.Config.Name == a.Server {
+			tier := child.Config.EffectiveContext()
+			if tier == config.ContextPinned {
+				g.mu.Unlock()
+				return SuccessResponse(req.ID, textContent(
+					fmt.Sprintf("Server %q is pinned — its tools are always available.", a.Server)))
+			}
+			if child.loaded {
+				g.mu.Unlock()
+				return SuccessResponse(req.ID, textContent(
+					fmt.Sprintf("Server %q is already loaded (%d tools).", a.Server, len(child.Tools))))
+			}
+			child.loaded = true
+			g.toolsChanged = true
+			g.mu.Unlock()
+			return SuccessResponse(req.ID, textContent(
+				fmt.Sprintf("Loaded %q — %d tools now available.", a.Server, len(child.Tools))))
+		}
+	}
+
+	// Case 2: lazy config not yet started → start it now.
+	for i, lc := range g.lazyConfigs {
+		if lc.Name == a.Server {
+			// Drop the write lock before the blocking start call.
+			g.mu.Unlock()
+
+			child, err := g.createAndStartChild_nolock(lc)
+			if err != nil {
+				return ErrorResponse(req.ID, CodeInternalError,
+					fmt.Sprintf("failed to start %q: %v", a.Server, err))
+			}
+
+			g.mu.Lock()
+			g.children = append(g.children, child)
+			g.lazyConfigs = append(g.lazyConfigs[:i], g.lazyConfigs[i+1:]...)
+			g.toolsChanged = true
+			g.mu.Unlock()
+
+			return SuccessResponse(req.ID, textContent(
+				fmt.Sprintf("Started and loaded %q — %d tools now available.", a.Server, len(child.Tools))))
+		}
+	}
+
+	g.mu.Unlock()
+	return ErrorResponse(req.ID, CodeInvalidParams,
+		fmt.Sprintf("unknown server %q — use forge_servers to see available servers", a.Server))
+}
+
+func (g *Gateway) handleForgeUnload(req *Request, args json.RawMessage) Response {
+	var a struct {
+		Server string `json:"server"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil || a.Server == "" {
+		return ErrorResponse(req.ID, CodeInvalidParams, "missing required argument: server")
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	for _, child := range g.children {
+		if child.Config.Name == a.Server {
+			if child.Config.EffectiveContext() == config.ContextPinned {
+				return ErrorResponse(req.ID, CodeInvalidParams,
+					fmt.Sprintf("server %q is pinned and cannot be unloaded", a.Server))
+			}
+			if !child.loaded {
+				return SuccessResponse(req.ID, textContent(
+					fmt.Sprintf("Server %q is already unloaded.", a.Server)))
+			}
+			child.loaded = false
+			g.toolsChanged = true
+			return SuccessResponse(req.ID, textContent(
+				fmt.Sprintf("Unloaded %q — %d tools removed from context.", a.Server, len(child.Tools))))
+		}
+	}
+
+	return ErrorResponse(req.ID, CodeInvalidParams,
+		fmt.Sprintf("unknown server: %s", a.Server))
+}
+
+func (g *Gateway) handleForgeServers(req *Request) Response {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("%-24s  %-10s  %-12s  %s\n", "NAME", "TIER", "STATE", "TOOLS"))
+	sb.WriteString(strings.Repeat("─", 56) + "\n")
+
+	for _, child := range g.children {
+		tier := child.Config.EffectiveContext()
+		state := "available"
+		if tier == config.ContextPinned {
+			state = "pinned"
+		} else if child.loaded {
+			state = "loaded"
+		}
+		sb.WriteString(fmt.Sprintf("%-24s  %-10s  %-12s  %d\n",
+			child.Config.Name, tier, state, len(child.Tools)))
+	}
+
+	for _, lc := range g.lazyConfigs {
+		sb.WriteString(fmt.Sprintf("%-24s  %-10s  %-12s  %s\n",
+			lc.Name, "lazy", "not started", "?"))
+	}
+
+	return SuccessResponse(req.ID, textContent(sb.String()))
+}
+
+// ── Resource and prompt routing (unchanged) ────────────────────────────────
 
 func (g *Gateway) handleResourcesList(req *Request) Response {
 	g.mu.RLock()
@@ -453,9 +713,9 @@ func (g *Gateway) handleResourcesRead(req *Request) Response {
 	g.mu.RUnlock()
 
 	if owner == nil {
-		return ErrorResponse(req.ID, CodeMethodNotFound, fmt.Sprintf("resource not found: %s", params.URI))
+		return ErrorResponse(req.ID, CodeMethodNotFound,
+			fmt.Sprintf("resource not found: %s", params.URI))
 	}
-
 	return g.forwardToChild(owner, req)
 }
 
@@ -472,6 +732,8 @@ func (g *Gateway) handlePromptsList(req *Request) Response {
 	}
 	return SuccessResponse(req.ID, map[string]interface{}{"prompts": prompts})
 }
+
+// ── Child forwarding ───────────────────────────────────────────────────────
 
 // forwardToChild sends req to a child and returns its response.
 // Safe for concurrent use — uses the child's request demux.
@@ -500,9 +762,21 @@ func (g *Gateway) forwardToChild(child *ChildServer, req *Request) Response {
 
 	select {
 	case resp := <-ch:
-		resp.ID = req.ID // remap to original client ID
+		resp.ID = req.ID
 		return resp
 	case <-time.After(30 * time.Second):
-		return ErrorResponse(req.ID, CodeInternalError, fmt.Sprintf("timeout forwarding to %s", child.Config.Name))
+		return ErrorResponse(req.ID, CodeInternalError,
+			fmt.Sprintf("timeout forwarding to %s", child.Config.Name))
+	}
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+// textContent wraps a string in MCP tool result content format.
+func textContent(text string) map[string]interface{} {
+	return map[string]interface{}{
+		"content": []map[string]interface{}{
+			{"type": "text", "text": text},
+		},
 	}
 }

@@ -8,6 +8,13 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Context tier constants for ServerConfig.Context.
+const (
+	ContextPinned    = "pinned"    // always started; full tools always in tools/list
+	ContextAvailable = "available" // started at gateway startup; tools loaded on demand
+	ContextLazy      = "lazy"      // not started until forge_load is explicitly called
+)
+
 // ServerConfig holds all configuration for a single MCP server managed by forge.
 type ServerConfig struct {
 	Name        string            `yaml:"name"`
@@ -19,6 +26,16 @@ type ServerConfig struct {
 	Secrets     []string          `yaml:"secrets"`
 	InstallPath string            `yaml:"install_path"`
 	Enabled     bool              `yaml:"enabled"`
+	Context     string            `yaml:"context"` // pinned | available | lazy
+}
+
+// EffectiveContext returns the context tier, defaulting to ContextAvailable
+// for existing configs that predate this field.
+func (s *ServerConfig) EffectiveContext() string {
+	if s.Context == "" {
+		return ContextAvailable
+	}
+	return s.Context
 }
 
 // Config is the top-level forge configuration.

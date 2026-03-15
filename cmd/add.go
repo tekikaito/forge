@@ -18,6 +18,7 @@ import (
 var (
 	addName    string
 	addRuntime string
+	addContext string
 )
 
 var addCmd = &cobra.Command{
@@ -41,6 +42,13 @@ Examples:
 	RunE: func(cmd *cobra.Command, args []string) error {
 		source := args[0]
 
+		if addContext != "" && addContext != config.ContextPinned && addContext != config.ContextAvailable && addContext != config.ContextLazy {
+			return fmt.Errorf("invalid --context %q: must be pinned, available, or lazy", addContext)
+		}
+		if addContext == "" {
+			addContext = config.ContextAvailable
+		}
+
 		// Smithery lookup: if source doesn't look like a URL or local path,
 		// resolve it from the registry first.
 		if !isURL(source) && !isLocalPath(source) {
@@ -54,6 +62,7 @@ Examples:
 func init() {
 	addCmd.Flags().StringVar(&addName, "name", "", "Name for the server (defaults to repo/registry name)")
 	addCmd.Flags().StringVar(&addRuntime, "runtime", "", "Runtime override: node or python")
+	addCmd.Flags().StringVar(&addContext, "context", "", "Context tier: pinned, available (default), or lazy")
 }
 
 // addFromRegistry resolves a short name via Smithery and installs locally.
@@ -117,6 +126,7 @@ func addFromRegistry(qualifiedName string) error {
 				Secrets:     []string{},
 				InstallPath: installPath,
 				Enabled:     true,
+				Context:     addContext,
 			}
 		} else if stdio != nil {
 			// Use command/args directly (e.g. npx -y @pkg).
@@ -131,6 +141,7 @@ func addFromRegistry(qualifiedName string) error {
 				Secrets:     []string{},
 				InstallPath: "",
 				Enabled:     true,
+				Context:     addContext,
 			}
 		}
 		break
@@ -194,6 +205,7 @@ func addFromURL(source string) error {
 	if err != nil {
 		return fmt.Errorf("install: %w", err)
 	}
+	serverCfg.Context = addContext
 
 	cfg.Servers = append(cfg.Servers, *serverCfg)
 	if err := config.Save(cfg); err != nil {

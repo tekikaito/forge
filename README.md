@@ -18,13 +18,13 @@ Then point Claude Desktop (or any MCP client) at one endpoint and get all your s
 
 Most MCP tooling assumes a cloud gateway or requires you to manually wire up each server in every AI client config. Forge takes a different approach:
 
-| | Forge | Cloud gateways |
-|---|---|---|
-| Runs on your machine | ✓ | ✗ |
-| Works offline | ✓ | ✗ |
-| Isolated runtimes (venv, npm) | ✓ | ✗ |
-| Single binary, no runtime dep | ✓ | ✗ |
-| Registry discovery | ✓ (Smithery) | ✓ |
+|                               | Forge        | Cloud gateways |
+| ----------------------------- | ------------ | -------------- |
+| Runs on your machine          | ✓            | ✗              |
+| Works offline                 | ✓            | ✗              |
+| Isolated runtimes (venv, npm) | ✓            | ✗              |
+| Single binary, no runtime dep | ✓            | ✗              |
+| Registry discovery            | ✓ (Smithery) | ✓              |
 
 Forge uses the [Smithery registry](https://smithery.ai) for discovery, then installs and runs everything locally.
 
@@ -148,11 +148,11 @@ Child servers run concurrently — multiple in-flight tool calls are handled in 
 
 ## Runtimes
 
-| Runtime | Isolation | Install method |
-|---|---|---|
-| Node.js | per-server npm prefix | `git clone` + `npm install` |
-| Python | per-server virtualenv | `git clone` + `python -m venv` + `pip install` |
-| npx | npm cache | `npx -y <package>` (no clone needed) |
+| Runtime | Isolation             | Install method                                 |
+| ------- | --------------------- | ---------------------------------------------- |
+| Node.js | per-server npm prefix | `git clone` + `npm install`                    |
+| Python  | per-server virtualenv | `git clone` + `python -m venv` + `pip install` |
+| npx     | npm cache             | `npx -y <package>` (no clone needed)           |
 
 ---
 
@@ -170,7 +170,7 @@ servers:
     env:
       LOG_LEVEL: info
     secrets:
-      - DATABASE_URL        # injected from forge secrets at runtime
+      - DATABASE_URL # injected from forge secrets at runtime
     install_path: /home/user/.config/forge/servers/postgres
     enabled: true
 ```

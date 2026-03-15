@@ -28,8 +28,8 @@ var listCmd = &cobra.Command{
 		red := color.New(color.FgRed)
 
 		// Print header.
-		header.Printf("%-24s  %-8s  %-8s  %s\n", "NAME", "RUNTIME", "ENABLED", "SOURCE")
-		fmt.Println(repeatStr("─", 80))
+		header.Printf("%-24s  %-9s  %-8s  %-9s  %s\n", "NAME", "RUNTIME", "ENABLED", "CONTEXT", "SOURCE")
+		fmt.Println(repeatStr("─", 90))
 
 		for _, s := range cfg.Servers {
 			enabled := red.Sprint("✗")
@@ -38,14 +38,15 @@ var listCmd = &cobra.Command{
 			}
 
 			source := s.Source
-			if len(source) > 40 {
-				source = source[:37] + "..."
+			if len(source) > 36 {
+				source = source[:33] + "..."
 			}
 
-			fmt.Printf("%-24s  %-8s  %-8s  %s\n",
+			fmt.Printf("%-24s  %-9s  %-8s  %-9s  %s\n",
 				s.Name,
 				s.Runtime,
 				enabled,
+				s.EffectiveContext(),
 				source,
 			)
 		}
